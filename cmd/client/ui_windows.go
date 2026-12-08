@@ -133,34 +133,49 @@ type windowUI struct {
 	table, visitorTable                                        *walk.TableView
 	auto                                                       *walk.CheckBox
 	status, device                                             *walk.Label
-	start, bind, submit, toggle, copy, logs                    *walk.PushButton
+	start, bind, submit, toggle, copy, logs, updateBtn         *walk.PushButton
 	visitorBind, visitorToggle, visitorCopy, visitorLogs       *walk.PushButton
 	model                                                      *tunnelTable
 	visitorModel                                               *visitorTable
 	last                                                       pipeResponse
+	mutex                                                      windows.Handle
 	busy, applying, quitting                                   bool
+}
+
+func (u *windowUI) releaseMutex() {
+	if u.mutex != 0 {
+		_ = windows.CloseHandle(u.mutex)
+		u.mutex = 0
+	}
 }
 
 func runWindow() error {
 	mutex, err := windows.CreateMutex(nil, false, windows.StringToUTF16Ptr(`Local\MultiFRP.Client`))
-	if mutex != 0 {
-		defer windows.CloseHandle(mutex)
-	}
 	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		if mutex != 0 {
+			_ = windows.CloseHandle(mutex)
+		}
 		walk.MsgBox(nil, "MultiFRP", "客户端已在运行，可从右下角托盘打开。", walk.MsgBoxIconInformation)
 		return nil
 	}
 	if err != nil {
+		if mutex != 0 {
+			_ = windows.CloseHandle(mutex)
+		}
 		return err
 	}
-	u := &windowUI{model: &tunnelTable{}, visitorModel: &visitorTable{}}
+	u := &windowUI{model: &tunnelTable{}, visitorModel: &visitorTable{}, mutex: mutex}
+	defer u.releaseMutex()
 	if err := (MainWindow{
-		AssignTo: &u.window, Title: "MultiFRP", Size: Size{Width: 920, Height: 520}, MinSize: Size{Width: 740, Height: 430},
+		AssignTo: &u.window, Title: "MultiFRP " + appVersion, Size: Size{Width: 920, Height: 520}, MinSize: Size{Width: 740, Height: 430},
 		Font:   Font{Family: "Microsoft YaHei UI", PointSize: 9},
 		Layout: VBox{Margins: Margins{Left: 18, Right: 18, Top: 16, Bottom: 14}, Spacing: 10},
 		Children: []Widget{
 			Composite{Layout: HBox{MarginsZero: true, Spacing: 10}, Children: []Widget{
-				Label{Text: "MultiFRP", Font: Font{Family: "Microsoft YaHei UI", PointSize: 20, Bold: true}}, HSpacer{},
+				Label{Text: "MultiFRP", Font: Font{Family: "Microsoft YaHei UI", PointSize: 20, Bold: true}},
+				Label{Text: appVersion, TextColor: walk.RGB(92, 105, 123)},
+				HSpacer{},
+				PushButton{AssignTo: &u.updateBtn, Text: "检查更新", OnClicked: u.checkUpdate},
 				CheckBox{AssignTo: &u.auto, Text: "开机自启动（Windows 登录前）", OnCheckedChanged: u.changeAuto},
 			}},
 			Label{AssignTo: &u.status, Text: "正在读取后台服务…", MaxSize: Size{Width: 850}},
@@ -679,4 +694,66 @@ func (u *windowUI) exit() {
 			}
 		}
 	}, func(pipeResponse) { u.quitting = true; walk.App().Exit(0) })
+}
+
+func (u *windowUI) checkUpdate() {
+	if u.busy {
+		return
+	}
+	u.busy = true
+	_ = u.status.SetText("正在检查新版本…")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		info, err := fetchLatestRelease(ctx)
+		cancel()
+		u.window.Synchronize(func() {
+			u.busy = false
+			if err != nil {
+				u.message(err)
+				return
+			}
+			if !isNewerVersion(appVersion, info.Tag) {
+				walk.MsgBox(u.window, "MultiFRP", fmt.Sprintf("当前已是最新版本（%s）。", appVersion), walk.MsgBoxIconInformation)
+				return
+			}
+			sizeText := ""
+			if info.Size > 0 {
+				sizeText = fmt.Sprintf("（约 %.1f MB）", float64(info.Size)/(1024*1024))
+			}
+			prompt := fmt.Sprintf("发现新版本 %s%s，当前版本为 %s。\n\n是否立即下载更新？更新完成后将自动重启客户端，原有绑定与隧道配置会完整保留。", info.Tag, sizeText, appVersion)
+			if walk.MsgBox(u.window, "发现新版本", prompt, walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
+				return
+			}
+			u.downloadAndApplyUpdate(info)
+		})
+	}()
+}
+
+func (u *windowUI) downloadAndApplyUpdate(info releaseInfo) {
+	if u.busy {
+		return
+	}
+	u.busy = true
+	_ = u.status.SetText("正在下载新版本 " + info.Tag + "…")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		tempExe, err := downloadRelease(ctx, info)
+		cancel()
+		u.window.Synchronize(func() {
+			u.busy = false
+			if err != nil {
+				u.message(err)
+				return
+			}
+			_ = u.status.SetText("正在启动更新程序…")
+			if err := launchUpdater(windows.Handle(u.window.Handle()), tempExe); err != nil {
+				_ = os.Remove(tempExe)
+				u.message(fmt.Errorf("无法启动更新程序：%w", err))
+				return
+			}
+			u.releaseMutex()
+			u.quitting = true
+			walk.App().Exit(0)
+		})
+	}()
 }

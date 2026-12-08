@@ -65,7 +65,7 @@ jobs:
           go-version-file: go.mod
       - name: Build Windows client
         shell: pwsh
-        run: ./build-client.ps1
+        run: ./build-client.ps1 -Version "${{ github.ref_name }}"
       - name: Publish release
         shell: bash
         env:
@@ -73,9 +73,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          test -s dist/MultiFRP-windows-amd64.exe
+          ASSET="dist/MultiFRP-${RELEASE_TAG}-windows-amd64.exe"
+          test -s "$ASSET"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/MultiFRP-windows-amd64.exe --clobber
+            gh release upload "$RELEASE_TAG" "$ASSET" --clobber
           else
-            gh release create "$RELEASE_TAG" dist/MultiFRP-windows-amd64.exe --verify-tag --generate-notes
+            gh release create "$RELEASE_TAG" "$ASSET" --verify-tag --generate-notes
           fi

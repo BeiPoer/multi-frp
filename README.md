@@ -58,7 +58,7 @@ Nginx 如果也在 Docker 中运行，需要使用 `host` 网络才能访问上�
 `.github/workflows/publish.yml` 使用仓库自带的 `GITHUB_TOKEN`，无需配置 Docker Hub 账号或额外发布 Token。仓库需允许 Actions 运行及工作流申请 `packages: write` 和 `contents: write` 权限。
 
 - 推送 `main`：运行 Go 测试，构建并推送 `latest` 和 `sha-<短提交号>` 镜像。
-- 推送 `v*` 标签：测试并发布同名镜像（例如 `v1.0.0`），然后复用 `build-client.ps1` 构建 Windows x64 EXE，创建同名 GitHub Release 并上传 `MultiFRP-windows-amd64.exe`。重跑时更新已有 Release 的同名附件。
+- 推送 `v*` 标签：测试并发布同名镜像（例如 `v1.0.0`），然后复用 `build-client.ps1` 构建 Windows x64 EXE，创建同名 GitHub Release 并上传 `MultiFRP-<版本号>-windows-amd64.exe`（例如 `MultiFRP-v1.1.0-windows-amd64.exe`）。重跑时更新已有 Release 的同名附件。
 - Actions 页可手动运行 `Publish`。选择 `main` 更新 `latest`；选择已有 `v*` 标签可重新执行该版本发布。标签发布不覆盖 `latest`。
 
 提交并推送代码后，发布版本示例：
@@ -72,7 +72,7 @@ git push origin v1.0.0
 
 ## 使用 Windows 客户端
 
-1. 从 [Releases](https://github.com/BeiPoer/multi-frp/releases) 下载并打开 `MultiFRP-windows-amd64.exe`，点击「绑定设备」，输入管理端地址和后台生成的一次性邀请码。首次安装 Windows 后台服务时需要本机管理员批准 UAC。一个邀请码可使用一次，有效期 24 小时。
+1. 从 [Releases](https://github.com/BeiPoer/multi-frp/releases) 下载并打开对应版本的 `MultiFRP-<版本号>-windows-amd64.exe`，点击「绑定设备」，输入管理端地址和后台生成的一次性邀请码。首次安装 Windows 后台服务时需要本机管理员批准 UAC。一个邀请码可使用一次，有效期 24 小时。
 2. 点击「申请隧道」，选择 TCP 公网隧道或 STCP 私有隧道，填写名称、本机地址和本机端口。后台批准后，EXE 会自动同步并尝试上线。TCP 隧道上线后可复制公网访问地址；STCP 隧道由后台授权其他已绑定设备后，被授权设备可在「STCP 访问」标签页设置本机监听端口并启用访问。
 3. 勾选「开机自启动（Windows 登录前）」，由 Windows 在电脑开机时启动后台服务。配置和设备凭据随后台服务保存，待网络可用后恢复已批准且启用的隧道。被映射的本机程序也需要在登录前已经监听端口。
 4. 点击窗口右上角的「×」隐藏到右下角托盘，点击托盘图标恢复窗口。右键选择「完全退出」时会停止后台服务并断开本机隧道，保留下次开机的自启动设置。取消勾选自启动会改为手动启动，当前服务会继续运行。
