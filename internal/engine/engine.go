@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/fatedier/frp/client"
@@ -10,7 +11,17 @@ import (
 	"multifrp/internal/control"
 )
 
-func New(remote control.Remote, tunnels []control.Tunnel) (*client.Service, error) {
+// VisitorSpec describes a locally bound STCP visitor to run inside frpc.
+type VisitorSpec struct {
+	TunnelID   string
+	ServerUser string
+	ServerName string
+	SecretKey  string
+	BindAddr   string
+	BindPort   int
+}
+
+func New(remote control.Remote, tunnels []control.Tunnel, visitors []VisitorSpec) (*client.Service, error) {
 	port := 443
 	protocol := "wss"
 	if remote.Origin.Scheme == "http" {
@@ -33,14 +44,14 @@ func New(remote control.Remote, tunnels []control.Tunnel) (*client.Service, erro
 		return nil, err
 	}
 	src := source.NewConfigSource()
-	if err := src.ReplaceAll(proxies(tunnels), nil); err != nil {
+	if err := src.ReplaceAll(proxies(tunnels), visitorConfigs(visitors)); err != nil {
 		return nil, err
 	}
 	return client.NewService(client.ServiceOptions{Common: config, ConfigSourceAggregator: source.NewAggregator(src)})
 }
 
-func Update(service *client.Service, tunnels []control.Tunnel) error {
-	return service.UpdateAllConfigurer(proxies(tunnels), nil)
+func Update(service *client.Service, tunnels []control.Tunnel, visitors []VisitorSpec) error {
+	return service.UpdateAllConfigurer(proxies(tunnels), visitorConfigs(visitors))
 }
 
 func proxies(tunnels []control.Tunnel) []v1.ProxyConfigurer {
@@ -49,11 +60,53 @@ func proxies(tunnels []control.Tunnel) []v1.ProxyConfigurer {
 		if t.State != "approved" || !t.Enabled {
 			continue
 		}
+		if t.Kind() == "stcp" {
+			if t.SecretKey == "" {
+				continue
+			}
+			proxy := &v1.STCPProxyConfig{
+				ProxyBaseConfig: v1.ProxyBaseConfig{
+					Name: t.ID, Type: "stcp", ProxyBackend: v1.ProxyBackend{LocalIP: t.LocalIP, LocalPort: t.LocalPort},
+				},
+				Secretkey:  t.SecretKey,
+				AllowUsers: slices.Clone(t.AllowedUsers),
+			}
+			proxy.Complete()
+			result = append(result, proxy)
+			continue
+		}
 		proxy := &v1.TCPProxyConfig{ProxyBaseConfig: v1.ProxyBaseConfig{
 			Name: t.ID, Type: "tcp", ProxyBackend: v1.ProxyBackend{LocalIP: t.LocalIP, LocalPort: t.LocalPort},
 		}, RemotePort: t.Port}
 		proxy.Complete()
 		result = append(result, proxy)
+	}
+	return result
+}
+
+func visitorConfigs(specs []VisitorSpec) []v1.VisitorConfigurer {
+	result := make([]v1.VisitorConfigurer, 0, len(specs))
+	for _, v := range specs {
+		if v.SecretKey == "" || v.BindPort < 1 || v.BindPort > 65535 {
+			continue
+		}
+		bindAddr := v.BindAddr
+		if bindAddr == "" {
+			bindAddr = "127.0.0.1"
+		}
+		cfg := &v1.STCPVisitorConfig{
+			VisitorBaseConfig: v1.VisitorBaseConfig{
+				Name:       "stcp-" + v.TunnelID,
+				Type:       "stcp",
+				ServerUser: v.ServerUser,
+				ServerName: v.ServerName,
+				SecretKey:  v.SecretKey,
+				BindAddr:   bindAddr,
+				BindPort:   v.BindPort,
+			},
+		}
+		cfg.Complete()
+		result = append(result, cfg)
 	}
 	return result
 }

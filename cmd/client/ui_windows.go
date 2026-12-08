@@ -35,13 +35,79 @@ func (t *tunnelTable) Value(row, column int) any {
 	case 0:
 		return item.Name
 	case 1:
-		return net.JoinHostPort(item.LocalIP, strconv.Itoa(item.LocalPort))
+		return strings.ToUpper(item.Kind())
 	case 2:
-		return item.Address
+		return net.JoinHostPort(item.LocalIP, strconv.Itoa(item.LocalPort))
 	case 3:
+		if item.Kind() == "stcp" {
+			if item.State == "approved" || item.State == "paused" {
+				return fmt.Sprintf("STCP 私有（授权 %d 台）", len(item.AllowedUsers))
+			}
+			return "STCP 私有"
+		}
+		return item.Address
+	case 4:
 		return tunnelLabel(item)
 	}
 	return ""
+}
+
+type visitorTable struct {
+	walk.TableModelBase
+	visitors []visitorView
+}
+
+func (v *visitorTable) RowCount() int { return len(v.visitors) }
+
+func (v *visitorTable) Value(row, column int) any {
+	item := v.visitors[row]
+	switch column {
+	case 0:
+		return item.Name
+	case 1:
+		return item.ServerDevice
+	case 2:
+		if item.BindPort == 0 {
+			return "未设置"
+		}
+		bindAddr := item.BindAddr
+		if bindAddr == "" {
+			bindAddr = "127.0.0.1"
+		}
+		return net.JoinHostPort(bindAddr, strconv.Itoa(item.BindPort))
+	case 3:
+		return visitorLabel(item)
+	}
+	return ""
+}
+
+func visitorLabel(v visitorView) string {
+	if v.BindPort == 0 {
+		return "未配置端口"
+	}
+	if !v.Enabled {
+		return "本机已停止"
+	}
+	if v.Online {
+		return "已启用 · 在线"
+	}
+	return "已启用 · 待暴露端上线"
+}
+
+func equalUITunnels(a, b []control.Tunnel) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if x.ID != y.ID || x.Name != y.Name || x.Type != y.Type || x.LocalIP != y.LocalIP ||
+			x.LocalPort != y.LocalPort || x.Port != y.Port || x.State != y.State ||
+			x.Enabled != y.Enabled || x.Online != y.Online || x.Address != y.Address ||
+			!slices.Equal(x.AllowedUsers, y.AllowedUsers) {
+			return false
+		}
+	}
+	return true
 }
 
 func tunnelLabel(t control.Tunnel) string {
@@ -63,14 +129,16 @@ func tunnelLabel(t control.Tunnel) string {
 }
 
 type windowUI struct {
-	window                                  *walk.MainWindow
-	table                                   *walk.TableView
-	auto                                    *walk.CheckBox
-	status, device                          *walk.Label
-	start, bind, submit, toggle, copy, logs *walk.PushButton
-	model                                   *tunnelTable
-	last                                    pipeResponse
-	busy, applying, quitting                bool
+	window                                                     *walk.MainWindow
+	table, visitorTable                                        *walk.TableView
+	auto                                                       *walk.CheckBox
+	status, device                                             *walk.Label
+	start, bind, submit, toggle, copy, logs                    *walk.PushButton
+	visitorBind, visitorToggle, visitorCopy, visitorLogs       *walk.PushButton
+	model                                                      *tunnelTable
+	visitorModel                                               *visitorTable
+	last                                                       pipeResponse
+	busy, applying, quitting                                   bool
 }
 
 func runWindow() error {
@@ -85,9 +153,9 @@ func runWindow() error {
 	if err != nil {
 		return err
 	}
-	u := &windowUI{model: &tunnelTable{}}
+	u := &windowUI{model: &tunnelTable{}, visitorModel: &visitorTable{}}
 	if err := (MainWindow{
-		AssignTo: &u.window, Title: "MultiFRP", Size: Size{Width: 885, Height: 500}, MinSize: Size{Width: 700, Height: 410},
+		AssignTo: &u.window, Title: "MultiFRP", Size: Size{Width: 920, Height: 520}, MinSize: Size{Width: 740, Height: 430},
 		Font:   Font{Family: "Microsoft YaHei UI", PointSize: 9},
 		Layout: VBox{Margins: Margins{Left: 18, Right: 18, Top: 16, Bottom: 14}, Spacing: 10},
 		Children: []Widget{
@@ -95,21 +163,58 @@ func runWindow() error {
 				Label{Text: "MultiFRP", Font: Font{Family: "Microsoft YaHei UI", PointSize: 20, Bold: true}}, HSpacer{},
 				CheckBox{AssignTo: &u.auto, Text: "开机自启动（Windows 登录前）", OnCheckedChanged: u.changeAuto},
 			}},
-			Label{AssignTo: &u.status, Text: "正在读取后台服务…", MaxSize: Size{Width: 815}},
+			Label{AssignTo: &u.status, Text: "正在读取后台服务…", MaxSize: Size{Width: 850}},
 			Composite{Layout: HBox{MarginsZero: true, Spacing: 8}, Children: []Widget{
 				PushButton{AssignTo: &u.start, Text: "启动后台服务", OnClicked: u.startService},
 				PushButton{AssignTo: &u.bind, Text: "绑定设备", OnClicked: u.bindDevice},
 				Label{AssignTo: &u.device, Text: "设备未绑定"}, HSpacer{},
-				PushButton{AssignTo: &u.submit, Text: "申请 TCP 隧道", OnClicked: u.submitTunnel},
+				PushButton{AssignTo: &u.submit, Text: "申请隧道", OnClicked: u.submitTunnel},
 			}},
-			TableView{AssignTo: &u.table, Model: u.model, StretchFactor: 1, LastColumnStretched: true, NotSortableByHeaderClick: true,
-				AlternatingRowBG: true, OnCurrentIndexChanged: u.updateButtons, OnItemActivated: u.copyAddress,
-				Columns: []TableViewColumn{{Title: "隧道名称", Width: 195}, {Title: "本机地址", Width: 165}, {Title: "公网访问地址", Width: 230}, {Title: "状态", Width: 125}}},
-			Composite{Layout: HBox{MarginsZero: true, Spacing: 8}, Children: []Widget{
-				PushButton{AssignTo: &u.copy, Text: "复制公网地址", OnClicked: u.copyAddress},
-				PushButton{AssignTo: &u.toggle, Text: "停止所选隧道", OnClicked: u.toggleTunnel},
-				HSpacer{}, PushButton{AssignTo: &u.logs, Text: "查看日志", OnClicked: u.openLogs},
-			}},
+			TabWidget{
+				StretchFactor: 1,
+				Pages: []TabPage{
+					{
+						Title:  "我的隧道（暴露本机服务）",
+						Layout: VBox{Margins: Margins{Left: 8, Right: 8, Top: 8, Bottom: 8}, Spacing: 8},
+						Children: []Widget{
+							TableView{AssignTo: &u.table, Model: u.model, StretchFactor: 1, LastColumnStretched: true, NotSortableByHeaderClick: true,
+								AlternatingRowBG: true, OnCurrentIndexChanged: u.updateButtons, OnItemActivated: u.copyAddress,
+								Columns: []TableViewColumn{
+									{Title: "隧道名称", Width: 175},
+									{Title: "类型", Width: 65},
+									{Title: "本机地址", Width: 155},
+									{Title: "访问方式", Width: 230},
+									{Title: "状态", Width: 120},
+								}},
+							Composite{Layout: HBox{MarginsZero: true, Spacing: 8}, Children: []Widget{
+								PushButton{AssignTo: &u.copy, Text: "复制公网地址", OnClicked: u.copyAddress},
+								PushButton{AssignTo: &u.toggle, Text: "停止所选隧道", OnClicked: u.toggleTunnel},
+								HSpacer{}, PushButton{AssignTo: &u.logs, Text: "查看日志", OnClicked: u.openLogs},
+							}},
+						},
+					},
+					{
+						Title:  "STCP 访问（连接远程服务）",
+						Layout: VBox{Margins: Margins{Left: 8, Right: 8, Top: 8, Bottom: 8}, Spacing: 8},
+						Children: []Widget{
+							TableView{AssignTo: &u.visitorTable, Model: u.visitorModel, StretchFactor: 1, LastColumnStretched: true, NotSortableByHeaderClick: true,
+								AlternatingRowBG: true, OnCurrentIndexChanged: u.updateButtons, OnItemActivated: u.copyVisitorAddress,
+								Columns: []TableViewColumn{
+									{Title: "隧道名称", Width: 200},
+									{Title: "来源设备", Width: 180},
+									{Title: "本机监听地址", Width: 210},
+									{Title: "状态", Width: 165},
+								}},
+							Composite{Layout: HBox{MarginsZero: true, Spacing: 8}, Children: []Widget{
+								PushButton{AssignTo: &u.visitorBind, Text: "设置本地端口", OnClicked: u.configureVisitor},
+								PushButton{AssignTo: &u.visitorToggle, Text: "启用访问", OnClicked: u.toggleVisitor},
+								PushButton{AssignTo: &u.visitorCopy, Text: "复制本机地址", OnClicked: u.copyVisitorAddress},
+								HSpacer{}, PushButton{AssignTo: &u.visitorLogs, Text: "查看日志", OnClicked: u.openLogs},
+							}},
+						},
+					},
+				},
+			},
 		},
 	}).Create(); err != nil {
 		return err
@@ -219,6 +324,7 @@ func (u *windowUI) render(state svc.State, automatic bool, result pipeResponse, 
 	u.bind.SetEnabled(!running || result.DeviceID == "" || result.Status == "设备授权已撤销")
 	u.submit.SetEnabled(running && result.DeviceID != "" && result.Status != "设备授权已撤销")
 	u.logs.SetEnabled(running)
+	u.visitorLogs.SetEnabled(running)
 	switch {
 	case errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST):
 		_ = u.status.SetText("后台服务尚未安装，绑定设备时会请求管理员授权")
@@ -234,13 +340,24 @@ func (u *windowUI) render(state svc.State, automatic bool, result pipeResponse, 
 	} else {
 		_ = u.device.SetText(result.Origin)
 	}
-	if !slices.Equal(u.model.tunnels, result.Tunnels) {
+	if !equalUITunnels(u.model.tunnels, result.Tunnels) {
 		selected, _ := u.selected()
 		u.model.tunnels = result.Tunnels
 		u.model.PublishRowsReset()
 		for i, t := range result.Tunnels {
 			if t.ID == selected.ID {
 				_ = u.table.SetCurrentIndex(i)
+				break
+			}
+		}
+	}
+	if !slices.Equal(u.visitorModel.visitors, result.Visitors) {
+		selected, _ := u.selectedVisitor()
+		u.visitorModel.visitors = result.Visitors
+		u.visitorModel.PublishRowsReset()
+		for i, v := range result.Visitors {
+			if v.TunnelID == selected.TunnelID {
+				_ = u.visitorTable.SetCurrentIndex(i)
 				break
 			}
 		}
@@ -256,6 +373,17 @@ func (u *windowUI) selected() (control.Tunnel, bool) {
 	return u.model.tunnels[index], true
 }
 
+func (u *windowUI) selectedVisitor() (visitorView, bool) {
+	if u.visitorTable == nil {
+		return visitorView{}, false
+	}
+	index := u.visitorTable.CurrentIndex()
+	if index < 0 || index >= len(u.visitorModel.visitors) {
+		return visitorView{}, false
+	}
+	return u.visitorModel.visitors[index], true
+}
+
 func (u *windowUI) updateButtons() {
 	if u.table == nil || u.copy == nil || u.toggle == nil {
 		return
@@ -268,6 +396,18 @@ func (u *windowUI) updateButtons() {
 		label = "启动所选隧道"
 	}
 	_ = u.toggle.SetText(label)
+
+	if u.visitorBind != nil && u.visitorToggle != nil && u.visitorCopy != nil {
+		v, vok := u.selectedVisitor()
+		u.visitorBind.SetEnabled(vok)
+		u.visitorToggle.SetEnabled(vok && v.BindPort > 0)
+		u.visitorCopy.SetEnabled(vok && v.BindPort > 0)
+		vLabel := "启用访问"
+		if v.Enabled {
+			vLabel = "停止访问"
+		}
+		_ = u.visitorToggle.SetText(vLabel)
+	}
 }
 
 func (u *windowUI) copyAddress() {
@@ -281,6 +421,49 @@ func (u *windowUI) copyAddress() {
 func (u *windowUI) toggleTunnel() {
 	if t, ok := u.selected(); ok {
 		u.request(pipeRequest{Action: "toggle", Tunnel: t}, nil)
+	}
+}
+
+func (u *windowUI) configureVisitor() {
+	v, ok := u.selectedVisitor()
+	if !ok {
+		return
+	}
+	bindAddr := v.BindAddr
+	if bindAddr == "" {
+		bindAddr = "127.0.0.1"
+	}
+	bindPort := ""
+	if v.BindPort > 0 {
+		bindPort = strconv.Itoa(v.BindPort)
+	}
+	values, confirmed := u.input("设置 STCP 本地端口 · "+v.Name, []field{{"本地监听 IP", bindAddr}, {"本地监听端口", bindPort}})
+	if !confirmed {
+		return
+	}
+	port, err := strconv.Atoi(values[1])
+	if err != nil || port < 1 || port > 65535 {
+		u.message(errors.New("请输入 1–65535 的本地端口"))
+		return
+	}
+	u.request(pipeRequest{Action: "set-visitor", Visitor: visitorView{TunnelID: v.TunnelID, BindAddr: values[0], BindPort: port}}, nil)
+}
+
+func (u *windowUI) toggleVisitor() {
+	if v, ok := u.selectedVisitor(); ok {
+		u.request(pipeRequest{Action: "toggle-visitor", Visitor: v}, nil)
+	}
+}
+
+func (u *windowUI) copyVisitorAddress() {
+	if v, ok := u.selectedVisitor(); ok && v.BindPort > 0 {
+		bindAddr := v.BindAddr
+		if bindAddr == "" {
+			bindAddr = "127.0.0.1"
+		}
+		if err := walk.Clipboard().SetText(net.JoinHostPort(bindAddr, strconv.Itoa(v.BindPort))); err != nil {
+			u.message(err)
+		}
 	}
 }
 
@@ -376,16 +559,57 @@ func (u *windowUI) bindDevice() {
 }
 
 func (u *windowUI) submitTunnel() {
-	values, ok := u.input("申请 TCP 隧道", []field{{"隧道名称", ""}, {"本机 IP", "127.0.0.1"}, {"本机端口", ""}})
-	if !ok {
+	var dlg *walk.Dialog
+	var accept, cancel *walk.PushButton
+	var kindBox *walk.ComboBox
+	var nameEdit, ipEdit, portEdit *walk.LineEdit
+	var name, kind, localIP string
+	var port int
+	result, err := (Dialog{
+		AssignTo: &dlg, Title: "申请隧道", DefaultButton: &accept, CancelButton: &cancel, Layout: VBox{},
+		Children: []Widget{
+			Label{Text: "隧道类型"},
+			ComboBox{AssignTo: &kindBox, Model: []string{"TCP 公网隧道", "STCP 私有隧道"}, CurrentIndex: 0},
+			Label{Text: "隧道名称"},
+			LineEdit{AssignTo: &nameEdit, MinSize: Size{Width: 355}},
+			Label{Text: "本机 IP"},
+			LineEdit{AssignTo: &ipEdit, Text: "127.0.0.1", MinSize: Size{Width: 355}},
+			Label{Text: "本机端口"},
+			LineEdit{AssignTo: &portEdit, MinSize: Size{Width: 355}},
+			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+				HSpacer{},
+				PushButton{AssignTo: &accept, Text: "确认", OnClicked: func() {
+					name = strings.TrimSpace(nameEdit.Text())
+					localIP = strings.TrimSpace(ipEdit.Text())
+					rawPort := strings.TrimSpace(portEdit.Text())
+					if name == "" || localIP == "" || rawPort == "" {
+						u.message(errors.New("请完整填写隧道名称、本机 IP 和端口"))
+						return
+					}
+					parsedPort, convErr := strconv.Atoi(rawPort)
+					if convErr != nil || parsedPort < 1 || parsedPort > 65535 {
+						u.message(errors.New("请输入 1–65535 的本机端口"))
+						return
+					}
+					kind = "tcp"
+					if kindBox.CurrentIndex() == 1 {
+						kind = "stcp"
+					}
+					port = parsedPort
+					dlg.Accept()
+				}},
+				PushButton{AssignTo: &cancel, Text: "取消", OnClicked: func() { dlg.Cancel() }},
+			}},
+		},
+	}).Run(u.window)
+	if err != nil {
+		u.message(err)
 		return
 	}
-	port, err := strconv.Atoi(values[2])
-	if err != nil || port < 1 || port > 65535 {
-		u.message(errors.New("请输入 1–65535 的本机端口"))
+	if result != walk.DlgCmdOK {
 		return
 	}
-	u.request(pipeRequest{Action: "submit", Tunnel: control.Tunnel{Name: values[0], LocalIP: values[1], LocalPort: port}}, nil)
+	u.request(pipeRequest{Action: "submit", Tunnel: control.Tunnel{Name: name, Type: kind, LocalIP: localIP, LocalPort: port}}, nil)
 }
 
 type field struct{ label, initial string }

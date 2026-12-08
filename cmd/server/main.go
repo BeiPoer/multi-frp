@@ -82,7 +82,7 @@ func run(ctx context.Context) error {
 	}
 	defer db.Close()
 	for _, t := range data.Tunnels {
-		if t.Port != 0 && (t.Port < first || t.Port > last) {
+		if t.Kind() == "tcp" && t.Port != 0 && (t.Port < first || t.Port > last) {
 			return fmt.Errorf("tunnel %s uses port %d outside the configured range", t.Name, t.Port)
 		}
 	}
@@ -93,6 +93,7 @@ func run(ctx context.Context) error {
 	}
 	a := &app{db: db, data: data, gateway: g, adminUser: env("MULTIFRP_ADMIN_USER", "admin"), adminPassword: digest(adminPassword),
 		secureCookies: os.Getenv("MULTIFRP_INSECURE_LOCAL") != "1", zone: zone, sessions: map[string]time.Time{}, online: map[string]bool{}, rates: map[string]rate{},
+		stcpTotals: map[string]traffic{}, stcpPending: map[string]traffic{},
 		runKey: make([]byte, 32)}
 	rand.Read(a.runKey)
 	pluginListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -209,10 +210,21 @@ func (a *app) authorizeFRP(w http.ResponseWriter, r *http.Request) {
 		}
 		owner, id, _ := strings.Cut(proxy.ProxyName, ".")
 		tunnel, ok := a.data.Tunnels[id]
-		if ok && owner == proxy.User.User && tunnel.DeviceID == owner && tunnel.State == "approved" && tunnel.Enabled && proxy.ProxyType == "tcp" && proxy.Group == "" && proxy.RemotePort == tunnel.Port {
-			if privatePort := a.gateway.privatePort(id); privatePort != 0 {
-				proxy.RemotePort = privatePort
-				response = plugin.Response{Content: proxy}
+		if ok && owner == proxy.User.User && tunnel.DeviceID == owner && tunnel.State == "approved" && tunnel.Enabled && proxy.Group == "" {
+			switch tunnel.Kind() {
+			case "tcp":
+				if proxy.ProxyType == "tcp" && proxy.RemotePort == tunnel.Port {
+					if privatePort := a.gateway.privatePort(id); privatePort != 0 {
+						proxy.RemotePort = privatePort
+						response = plugin.Response{Content: proxy}
+					}
+				}
+			case "stcp":
+				if proxy.ProxyType == "stcp" && proxy.RemotePort == 0 && tunnel.SecretKey != "" {
+					proxy.Sk = tunnel.SecretKey
+					proxy.AllowUsers = a.activeAllowedUsersLocked(tunnel)
+					response = plugin.Response{Content: proxy}
+				}
 			}
 		}
 	}
@@ -220,28 +232,75 @@ func (a *app) authorizeFRP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) pollFRP(ctx context.Context, client *http.Client) {
-	request, err := http.NewRequestWithContext(ctx, "GET", "http://"+dashboardAddr+"/api/proxy/tcp", nil)
-	if err != nil {
-		return
-	}
 	online := map[string]bool{}
-	response, err := client.Do(request)
-	if err == nil {
-		defer response.Body.Close()
+	stcpStats := map[string]traffic{}
+	for _, proxyType := range []string{"tcp", "stcp"} {
+		request, err := http.NewRequestWithContext(ctx, "GET", "http://"+dashboardAddr+"/api/proxy/"+proxyType, nil)
+		if err != nil {
+			continue
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			continue
+		}
 		var result struct {
-			Proxies []struct{ Name, Status string }
+			Proxies []struct {
+				Name            string `json:"name"`
+				Status          string `json:"status"`
+				TodayTrafficIn  int64  `json:"todayTrafficIn"`
+				TodayTrafficOut int64  `json:"todayTrafficOut"`
+			}
 		}
 		if response.StatusCode == 200 && json.NewDecoder(response.Body).Decode(&result) == nil {
 			for _, proxy := range result.Proxies {
 				if proxy.Status == "online" {
 					online[proxy.Name] = true
 				}
+				if proxyType == "stcp" {
+					_, id, ok := strings.Cut(proxy.Name, ".")
+					if ok && id != "" {
+						in := uint64(max(proxy.TodayTrafficIn, 0))
+						out := uint64(max(proxy.TodayTrafficOut, 0))
+						stcpStats[id] = traffic{In: in, Out: out}
+					}
+				}
 			}
 		}
+		response.Body.Close()
 	}
 	a.mu.Lock()
 	a.online = online
+	for id, current := range stcpStats {
+		prev := a.stcpTotals[id]
+		var delta traffic
+		if current.In >= prev.In {
+			delta.In = current.In - prev.In
+		} else {
+			delta.In = current.In
+		}
+		if current.Out >= prev.Out {
+			delta.Out = current.Out - prev.Out
+		} else {
+			delta.Out = current.Out
+		}
+		a.stcpTotals[id] = current
+		if delta != (traffic{}) {
+			old := a.stcpPending[id]
+			a.stcpPending[id] = traffic{In: old.In + delta.In, Out: old.Out + delta.Out}
+		}
+	}
 	a.mu.Unlock()
+}
+
+func (a *app) takeSTCPSamples() map[string]traffic {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.stcpPending) == 0 {
+		return nil
+	}
+	result := a.stcpPending
+	a.stcpPending = map[string]traffic{}
+	return result
 }
 
 func (a *app) sampleLoop(ctx context.Context) {
@@ -253,6 +312,10 @@ func (a *app) sampleLoop(ctx context.Context) {
 	pending := map[time.Time]map[string]traffic{}
 	flush := func(now time.Time) {
 		samples := a.gateway.sample()
+		for id, delta := range a.takeSTCPSamples() {
+			old := samples[id]
+			samples[id] = traffic{old.In + delta.In, old.Out + delta.Out}
+		}
 		elapsed := now.Sub(previous).Seconds()
 		previous = now
 		minute := now.Truncate(time.Minute)
@@ -287,8 +350,8 @@ func (a *app) sampleLoop(ctx context.Context) {
 	for {
 		select {
 		case now := <-ticker.C:
-			flush(now)
 			a.pollFRP(ctx, client)
+			flush(now)
 		case <-ctx.Done():
 			flush(time.Now())
 			return

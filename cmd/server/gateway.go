@@ -72,7 +72,7 @@ func (g *gateway) reconcile(data state, save func() error) error {
 		used[port] = true
 	}
 	for id, tunnel := range data.Tunnels {
-		if tunnel.State != "approved" || !tunnel.Enabled || data.Devices[tunnel.DeviceID].Revoked || g.routes[tunnel.Port] != nil {
+		if tunnel.Kind() != "tcp" || tunnel.State != "approved" || !tunnel.Enabled || data.Devices[tunnel.DeviceID].Revoked || g.routes[tunnel.Port] != nil {
 			continue
 		}
 		listener, err := net.Listen("tcp", net.JoinHostPort(g.host, strconv.Itoa(tunnel.Port)))
@@ -104,7 +104,7 @@ func (g *gateway) reconcile(data state, save func() error) error {
 	g.privatePorts = privatePorts
 	for port, previous := range g.routes {
 		tunnel := data.Tunnels[previous.id]
-		if tunnel.Port == port && tunnel.State == "approved" && tunnel.Enabled && !data.Devices[tunnel.DeviceID].Revoked {
+		if tunnel.Kind() == "tcp" && tunnel.Port == port && tunnel.State == "approved" && tunnel.Enabled && !data.Devices[tunnel.DeviceID].Revoked {
 			continue
 		}
 		previous.closed = true
@@ -116,7 +116,7 @@ func (g *gateway) reconcile(data state, save func() error) error {
 		delete(g.routes, port)
 	}
 	for id, tunnel := range data.Tunnels {
-		if tunnel.State != "approved" || !tunnel.Enabled || data.Devices[tunnel.DeviceID].Revoked || g.routes[tunnel.Port] != nil {
+		if tunnel.Kind() != "tcp" || tunnel.State != "approved" || !tunnel.Enabled || data.Devices[tunnel.DeviceID].Revoked || g.routes[tunnel.Port] != nil {
 			continue
 		}
 		if g.meters[id] == nil {

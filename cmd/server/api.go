@@ -35,6 +35,8 @@ type app struct {
 	zone                     *time.Location
 	online                   map[string]bool
 	rates                    map[string]rate
+	stcpTotals               map[string]traffic
+	stcpPending              map[string]traffic
 }
 
 type rate struct {
@@ -216,10 +218,77 @@ func credentials(r *http.Request) (string, string) {
 	return id, token
 }
 
-func (a *app) decorate(tunnel control.Tunnel) control.Tunnel {
+func (a *app) activeAllowedUsersLocked(tunnel control.Tunnel) []string {
+	if tunnel.Kind() != "stcp" || len(tunnel.AllowedUsers) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(tunnel.AllowedUsers))
+	allowed := make([]string, 0, len(tunnel.AllowedUsers))
+	for _, deviceID := range tunnel.AllowedUsers {
+		if seen[deviceID] {
+			continue
+		}
+		dev, ok := a.data.Devices[deviceID]
+		if !ok || dev.Revoked {
+			continue
+		}
+		seen[deviceID] = true
+		allowed = append(allowed, deviceID)
+	}
+	slices.Sort(allowed)
+	return allowed
+}
+
+func validateAllowedUsers(s *state, ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(ids))
+	allowed := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		dev, ok := s.Devices[id]
+		if !ok || dev.Revoked {
+			return nil, failure{400, "所选访问设备不存在或已撤销授权"}
+		}
+		seen[id] = true
+		allowed = append(allowed, id)
+	}
+	slices.Sort(allowed)
+	return allowed, nil
+}
+
+func removeAllowedUser(s *state, deviceID string) {
+	for key, tunnel := range s.Tunnels {
+		if tunnel.Kind() != "stcp" || len(tunnel.AllowedUsers) == 0 {
+			continue
+		}
+		filtered := slices.DeleteFunc(slices.Clone(tunnel.AllowedUsers), func(id string) bool { return id == deviceID })
+		if len(filtered) != len(tunnel.AllowedUsers) {
+			tunnel.AllowedUsers = filtered
+			s.Tunnels[key] = tunnel
+		}
+	}
+}
+
+func (a *app) decorate(tunnel control.Tunnel, includeSecret bool) control.Tunnel {
+	tunnel.Type = tunnel.Kind()
 	tunnel.Online = a.online[proxyName(tunnel)] && tunnel.Enabled && tunnel.State == "approved" && !a.data.Devices[tunnel.DeviceID].Revoked
-	if tunnel.Port != 0 {
-		tunnel.Address = net.JoinHostPort(a.data.Domain, strconv.Itoa(tunnel.Port))
+	if tunnel.Kind() == "tcp" {
+		if tunnel.Port != 0 {
+			tunnel.Address = net.JoinHostPort(a.data.Domain, strconv.Itoa(tunnel.Port))
+		}
+		tunnel.SecretKey = ""
+		tunnel.AllowedUsers = nil
+	} else {
+		tunnel.Address = ""
+		tunnel.AllowedUsers = a.activeAllowedUsersLocked(tunnel)
+		if !includeSecret || tunnel.State != "approved" || !tunnel.Enabled || a.data.Devices[tunnel.DeviceID].Revoked {
+			tunnel.SecretKey = ""
+		}
 	}
 	return tunnel
 }
@@ -232,33 +301,61 @@ func (a *app) clientState(w http.ResponseWriter, r *http.Request) {
 		fail(w, failure{403, "设备授权无效或已撤销"})
 		return
 	}
-	result := control.DeviceState{DeviceID: id, Tunnels: []control.Tunnel{}}
+	result := control.DeviceState{DeviceID: id, Tunnels: []control.Tunnel{}, Visitors: []control.VisitorGrant{}}
 	for _, tunnel := range a.data.Tunnels {
 		if tunnel.DeviceID == id {
-			result.Tunnels = append(result.Tunnels, a.decorate(tunnel))
+			result.Tunnels = append(result.Tunnels, a.decorate(tunnel, true))
+		}
+		if tunnel.Kind() == "stcp" && tunnel.State == "approved" && tunnel.Enabled && tunnel.SecretKey != "" {
+			owner, ok := a.data.Devices[tunnel.DeviceID]
+			if ok && !owner.Revoked && slices.Contains(tunnel.AllowedUsers, id) {
+				result.Visitors = append(result.Visitors, control.VisitorGrant{
+					TunnelID:     tunnel.ID,
+					Name:         tunnel.Name,
+					ServerDevice: owner.Name,
+					ServerUser:   tunnel.DeviceID,
+					ServerName:   tunnel.ID,
+					SecretKey:    tunnel.SecretKey,
+					Online:       a.online[proxyName(tunnel)],
+				})
+			}
 		}
 	}
 	a.mu.RUnlock()
 	slices.SortFunc(result.Tunnels, func(x, y control.Tunnel) int { return strings.Compare(x.Name, y.Name) })
+	slices.SortFunc(result.Visitors, func(x, y control.VisitorGrant) int {
+		if c := strings.Compare(x.Name, y.Name); c != 0 {
+			return c
+		}
+		return strings.Compare(x.TunnelID, y.TunnelID)
+	})
 	respond(w, 200, result)
 }
 
 func (a *app) requestTunnel(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Name, LocalIP string
-		LocalPort     int
+		Name, Type, LocalIP string
+		LocalPort           int
 	}
 	if !decode(w, r, &request) {
 		return
 	}
 	id, token := credentials(r)
 	request.Name = strings.TrimSpace(request.Name)
+	kind := strings.ToLower(strings.TrimSpace(request.Type))
+	if kind == "" {
+		kind = "tcp"
+	}
+	if kind != "tcp" && kind != "stcp" {
+		fail(w, failure{400, "隧道类型仅支持 tcp 或 stcp"})
+		return
+	}
 	ip := net.ParseIP(strings.TrimSpace(request.LocalIP))
 	if request.Name == "" || len(request.Name) > 120 || ip == nil || ip.IsUnspecified() || ip.IsMulticast() || request.LocalPort < 1 || request.LocalPort > 65535 {
 		fail(w, failure{400, "请输入名称、有效本机 IP 和 1–65535 的端口"})
 		return
 	}
-	tunnel := control.Tunnel{ID: randomID(12), DeviceID: id, Name: request.Name, LocalIP: ip.String(), LocalPort: request.LocalPort, State: "pending"}
+	tunnel := control.Tunnel{ID: randomID(12), DeviceID: id, Name: request.Name, Type: kind, LocalIP: ip.String(), LocalPort: request.LocalPort, State: "pending"}
 	a.mu.Lock()
 	err := a.changeLocked(func(s *state) error {
 		if !a.verifyLocked(id, token) {
@@ -414,6 +511,7 @@ func (a *app) revoke(w http.ResponseWriter, r *http.Request) {
 			}
 			s.Tunnels[key] = tunnel
 		}
+		removeAllowedUser(s, id)
 		return nil
 	})
 	a.mu.Unlock()
@@ -445,6 +543,7 @@ func (a *app) deleteDevice(w http.ResponseWriter, r *http.Request) {
 				delete(s.Tunnels, key)
 			}
 		}
+		removeAllowedUser(s, id)
 		return nil
 	})
 	a.mu.Unlock()
@@ -483,8 +582,9 @@ func (a *app) choosePublicPort(tunnels map[string]control.Tunnel, tunnelID strin
 
 func (a *app) setTunnel(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Action string
-		Port   *int
+		Action       string
+		Port         *int
+		AllowedUsers []string
 	}
 	if !decode(w, r, &request) {
 		return
@@ -500,6 +600,23 @@ func (a *app) setTunnel(w http.ResponseWriter, r *http.Request) {
 		case "approve", "change-port":
 			if s.Devices[tunnel.DeviceID].Revoked {
 				return failure{409, "设备授权已撤销"}
+			}
+			if tunnel.Kind() == "stcp" {
+				if request.Action == "change-port" {
+					return failure{400, "STCP 隧道不使用公网端口"}
+				}
+				if tunnel.State != "pending" {
+					return failure{409, "此隧道无法批准"}
+				}
+				allowed, err := validateAllowedUsers(s, request.AllowedUsers)
+				if err != nil {
+					return err
+				}
+				tunnel.State, tunnel.Enabled = "approved", true
+				tunnel.Port = 0
+				tunnel.SecretKey = randomID(32)
+				tunnel.AllowedUsers = allowed
+				break
 			}
 			if request.Action == "approve" {
 				if tunnel.State != "pending" {
@@ -519,6 +636,18 @@ func (a *app) setTunnel(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			tunnel.Port = port
+		case "set-access":
+			if tunnel.Kind() != "stcp" {
+				return failure{400, "只有 STCP 隧道可以设置访问权限"}
+			}
+			if tunnel.State != "approved" || s.Devices[tunnel.DeviceID].Revoked {
+				return failure{409, "此隧道无法修改访问权限"}
+			}
+			allowed, err := validateAllowedUsers(s, request.AllowedUsers)
+			if err != nil {
+				return err
+			}
+			tunnel.AllowedUsers = allowed
 		case "reject":
 			if tunnel.State != "pending" {
 				return failure{409, "此隧道无法拒绝"}
@@ -571,7 +700,7 @@ func (a *app) dashboard(w http.ResponseWriter, r *http.Request) {
 		devices = append(devices, item)
 	}
 	for id, tunnel := range a.data.Tunnels {
-		tunnels = append(tunnels, tunnelView{Tunnel: a.decorate(tunnel), Device: a.data.Devices[tunnel.DeviceID].Name, Rate: a.rates[id]})
+		tunnels = append(tunnels, tunnelView{Tunnel: a.decorate(tunnel, false), Device: a.data.Devices[tunnel.DeviceID].Name, Rate: a.rates[id]})
 	}
 	a.mu.RUnlock()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, a.zone)

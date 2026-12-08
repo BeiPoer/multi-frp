@@ -98,7 +98,7 @@ func TestComposeTunnelLifecycle(t *testing.T) {
 	localPort := backend.Addr().(*net.TCPAddr).Port
 	startClient := func(owner control.Remote, tunnel control.Tunnel) (*client.Service, func()) {
 		t.Helper()
-		service, err := engine.New(owner, []control.Tunnel{tunnel})
+		service, err := engine.New(owner, []control.Tunnel{tunnel}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -221,7 +221,7 @@ func TestComposeTunnelLifecycle(t *testing.T) {
 	if err != nil || len(moved.Tunnels) != 1 || moved.Tunnels[0].ID != a.ID || moved.Tunnels[0].Address != "localhost:"+strconv.Itoa(newPort) {
 		t.Fatalf("client did not receive new public port: %+v %v", moved, err)
 	}
-	if err := engine.Update(service, moved.Tunnels); err != nil {
+	if err := engine.Update(service, moved.Tunnels, nil); err != nil {
 		t.Fatal(err)
 	}
 	a = moved.Tunnels[0]

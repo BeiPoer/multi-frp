@@ -53,12 +53,17 @@ td button { min-height: 30px; }
 .status { display: inline-block; border-radius: 999px; padding: 2px 8px; background: #edf0f5; color: #46546c; }
 .status.online { background: #e4f6ef; color: #11624d; }
 .status.pending { background: #fff2cf; color: #795300; }
+.badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 5px; font-size: 11px; font-weight: 650; background: #edf2f9; color: #36507a; vertical-align: middle; }
+.badge.stcp { background: #efe9ff; color: #5432a8; }
 .empty { text-align: center; padding-block: 30px; color: var(--muted); }
 #message { margin: 12px 0; padding: 9px 12px; border-radius: 7px; background: #ecf4ff; color: #1c4b91; }
 #message.error { background: #fce9e9; color: #95212b; }
 dialog { width: min(810px, calc(100% - 32px)); border: 1px solid var(--border); border-radius: 12px; padding: 23px; color: inherit; }
 dialog::backdrop { background: #15223985; }
-#port-dialog, #invite-dialog { max-width: 420px; }
+#port-dialog, #invite-dialog, #access-dialog { max-width: 440px; }
+.access-list { display: grid; gap: 8px; max-height: 260px; overflow-y: auto; padding: 4px 0; }
+.access-item { display: flex; align-items: center; gap: 8px; font-weight: 400; padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; cursor: pointer; }
+.access-item input[type="checkbox"] { width: auto; min-height: auto; margin: 0; }
 .dialog-form { display: grid; gap: 12px; margin-top: 16px; }
 .dialog-error { color: #95212b; }
 .dialog-actions { display: flex; justify-content: end; gap: 8px; }

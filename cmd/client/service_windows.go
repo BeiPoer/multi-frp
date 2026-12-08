@@ -26,21 +26,40 @@ import (
 const serviceName = "MultiFRP"
 const pipePath = `\\.\pipe\MultiFRP.Control`
 
+type visitorBinding struct {
+	BindAddr string
+	BindPort int
+	Enabled  bool
+}
+
+type visitorView struct {
+	TunnelID     string
+	Name         string
+	ServerDevice string
+	BindAddr     string
+	BindPort     int
+	Enabled      bool
+	Online       bool
+}
+
 type settings struct {
 	Origin      string
 	Credentials control.Enrollment
 	Disabled    map[string]bool
+	Visitors    map[string]visitorBinding
 }
 
 type pipeRequest struct {
 	Action             string
 	Origin, Code, Name string
 	Tunnel             control.Tunnel
+	Visitor            visitorView
 }
 
 type pipeResponse struct {
 	Error, Origin, DeviceID, Status, Log string
 	Tunnels                              []control.Tunnel
+	Visitors                             []visitorView
 }
 
 type daemon struct {
@@ -63,7 +82,8 @@ func (s serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, s
 		return false, 1
 	}
 	defer db.Close()
-	d := &daemon{db: db, logPath: filepath.Join(path, "frpc.log"), changed: make(chan struct{}, 1), status: "等待连接", config: settings{Disabled: map[string]bool{}}}
+	d := &daemon{db: db, logPath: filepath.Join(path, "frpc.log"), changed: make(chan struct{}, 1), status: "等待连接",
+		config: settings{Disabled: map[string]bool{}, Visitors: map[string]visitorBinding{}}}
 	if err := d.load(); err != nil {
 		return false, 2
 	}
@@ -110,6 +130,9 @@ func (d *daemon) load() error {
 		err := json.Unmarshal(bucket.Get(configKey), &d.config)
 		if d.config.Disabled == nil {
 			d.config.Disabled = map[string]bool{}
+		}
+		if d.config.Visitors == nil {
+			d.config.Visitors = map[string]visitorBinding{}
 		}
 		return err
 	})
@@ -221,6 +244,72 @@ func (d *daemon) command(ctx context.Context, request pipeRequest) pipeResponse 
 		if err == nil {
 			d.wake()
 		}
+	case "set-visitor":
+		d.mu.Lock()
+		found := false
+		for _, v := range d.snapshot.Visitors {
+			if v.TunnelID == request.Visitor.TunnelID {
+				found = true
+				break
+			}
+		}
+		bindAddr := strings.TrimSpace(request.Visitor.BindAddr)
+		if bindAddr == "" {
+			bindAddr = "127.0.0.1"
+		}
+		ip := net.ParseIP(bindAddr)
+		switch {
+		case !found:
+			err = errors.New("未找到已授权的 STCP 隧道")
+		case ip == nil || ip.IsMulticast():
+			err = errors.New("请输入有效的本地监听 IP")
+		case request.Visitor.BindPort < 1 || request.Visitor.BindPort > 65535:
+			err = errors.New("请输入 1–65535 的本地端口")
+		default:
+			bindAddr = ip.String()
+			for id, existing := range d.config.Visitors {
+				if id != request.Visitor.TunnelID && existing.BindPort == request.Visitor.BindPort && existing.BindAddr == bindAddr {
+					err = errors.New("该本地监听地址与端口已被其他 STCP 访问项占用")
+					break
+				}
+			}
+			if err == nil {
+				next := d.config
+				next.Visitors = maps.Clone(d.config.Visitors)
+				if next.Visitors == nil {
+					next.Visitors = map[string]visitorBinding{}
+				}
+				next.Visitors[request.Visitor.TunnelID] = visitorBinding{BindAddr: bindAddr, BindPort: request.Visitor.BindPort, Enabled: true}
+				err = d.save(next)
+			}
+		}
+		d.mu.Unlock()
+		if err == nil {
+			d.wake()
+		}
+	case "toggle-visitor":
+		d.mu.Lock()
+		found := false
+		for _, v := range d.snapshot.Visitors {
+			if v.TunnelID == request.Visitor.TunnelID {
+				found = true
+				break
+			}
+		}
+		binding, ok := d.config.Visitors[request.Visitor.TunnelID]
+		if !found || !ok || binding.BindPort == 0 {
+			err = errors.New("请先设置本地监听端口")
+		} else {
+			next := d.config
+			next.Visitors = maps.Clone(d.config.Visitors)
+			binding.Enabled = !binding.Enabled
+			next.Visitors[request.Visitor.TunnelID] = binding
+			err = d.save(next)
+		}
+		d.mu.Unlock()
+		if err == nil {
+			d.wake()
+		}
 	default:
 		err = errors.New("未知客户端操作")
 	}
@@ -234,7 +323,20 @@ func (d *daemon) command(ctx context.Context, request pipeRequest) pipeResponse 
 		if row.Enabled && d.config.Disabled[row.ID] {
 			row.State, row.Online = "paused", false
 		}
+		row.SecretKey = ""
 		result.Tunnels = append(result.Tunnels, row)
+	}
+	for _, grant := range d.snapshot.Visitors {
+		binding := d.config.Visitors[grant.TunnelID]
+		result.Visitors = append(result.Visitors, visitorView{
+			TunnelID:     grant.TunnelID,
+			Name:         grant.Name,
+			ServerDevice: grant.ServerDevice,
+			BindAddr:     binding.BindAddr,
+			BindPort:     binding.BindPort,
+			Enabled:      binding.Enabled,
+			Online:       grant.Online,
+		})
 	}
 	return result
 }
@@ -253,7 +355,7 @@ func (d *daemon) enroll(ctx context.Context, request pipeRequest) error {
 	if err != nil {
 		return err
 	}
-	if err := d.save(settings{Origin: remote.Origin.String(), Credentials: credentials, Disabled: map[string]bool{}}); err != nil {
+	if err := d.save(settings{Origin: remote.Origin.String(), Credentials: credentials, Disabled: map[string]bool{}, Visitors: map[string]visitorBinding{}}); err != nil {
 		return err
 	}
 	d.status = "设备已绑定，正在同步"
@@ -280,9 +382,25 @@ func (d *daemon) syncLoop(ctx context.Context) {
 }
 
 type tunnelRuntime struct {
-	frpc     *client.Service
-	finished chan struct{}
-	applied  []control.Tunnel
+	frpc            *client.Service
+	finished        chan struct{}
+	appliedTunnels  []control.Tunnel
+	appliedVisitors []engine.VisitorSpec
+}
+
+func equalTunnels(a, b []control.Tunnel) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if x.ID != y.ID || x.Type != y.Type || x.State != y.State || x.Enabled != y.Enabled ||
+			x.LocalIP != y.LocalIP || x.LocalPort != y.LocalPort || x.Port != y.Port ||
+			x.SecretKey != y.SecretKey || !slices.Equal(x.AllowedUsers, y.AllowedUsers) {
+			return false
+		}
+	}
+	return true
 }
 
 func (runtime *tunnelRuntime) stop() {
@@ -293,26 +411,27 @@ func (runtime *tunnelRuntime) stop() {
 	}
 }
 
-func (runtime *tunnelRuntime) apply(ctx context.Context, remote control.Remote, next []control.Tunnel) error {
-	if len(next) == 0 {
+func (runtime *tunnelRuntime) apply(ctx context.Context, remote control.Remote, nextTunnels []control.Tunnel, nextVisitors []engine.VisitorSpec) error {
+	if len(nextTunnels) == 0 && len(nextVisitors) == 0 {
 		runtime.stop()
 		return nil
 	}
 	if runtime.frpc == nil {
-		service, err := engine.New(remote, next)
+		service, err := engine.New(remote, nextTunnels, nextVisitors)
 		if err != nil {
 			return err
 		}
 		done := make(chan struct{})
-		*runtime = tunnelRuntime{frpc: service, finished: done, applied: next}
+		*runtime = tunnelRuntime{frpc: service, finished: done, appliedTunnels: nextTunnels, appliedVisitors: nextVisitors}
 		go func() { defer close(done); _ = service.Run(ctx) }()
 		return nil
 	}
-	if !slices.Equal(runtime.applied, next) {
-		if err := engine.Update(runtime.frpc, next); err != nil {
+	if !equalTunnels(runtime.appliedTunnels, nextTunnels) || !slices.Equal(runtime.appliedVisitors, nextVisitors) {
+		if err := engine.Update(runtime.frpc, nextTunnels, nextVisitors); err != nil {
 			return err
 		}
-		runtime.applied = next
+		runtime.appliedTunnels = nextTunnels
+		runtime.appliedVisitors = nextVisitors
 	}
 	return nil
 }
@@ -353,16 +472,46 @@ func (d *daemon) syncTunnels(ctx context.Context, runtime *tunnelRuntime) {
 	// Disabling a tunnel locally takes effect even if the management API is unavailable.
 	d.mu.RLock()
 	disabled := d.config.Disabled
+	visitorBindings := d.config.Visitors
 	d.mu.RUnlock()
 	var tunnels []control.Tunnel
 	for _, t := range state.Tunnels {
 		if t.State == "approved" && t.Enabled && !disabled[t.ID] {
-			tunnels = append(tunnels, control.Tunnel{ID: t.ID, State: t.State, Enabled: true,
-				LocalIP: t.LocalIP, LocalPort: t.LocalPort, Port: t.Port})
+			tunnels = append(tunnels, control.Tunnel{
+				ID:           t.ID,
+				Type:         t.Kind(),
+				State:        t.State,
+				Enabled:      true,
+				LocalIP:      t.LocalIP,
+				LocalPort:    t.LocalPort,
+				Port:         t.Port,
+				SecretKey:    t.SecretKey,
+				AllowedUsers: slices.Clone(t.AllowedUsers),
+			})
 		}
 	}
 	slices.SortFunc(tunnels, func(a, b control.Tunnel) int { return strings.Compare(a.ID, b.ID) })
-	if err := runtime.apply(ctx, remote, tunnels); err != nil {
+	var visitors []engine.VisitorSpec
+	for _, grant := range state.Visitors {
+		binding, ok := visitorBindings[grant.TunnelID]
+		if !ok || !binding.Enabled || binding.BindPort < 1 || binding.BindPort > 65535 {
+			continue
+		}
+		bindAddr := binding.BindAddr
+		if bindAddr == "" {
+			bindAddr = "127.0.0.1"
+		}
+		visitors = append(visitors, engine.VisitorSpec{
+			TunnelID:   grant.TunnelID,
+			ServerUser: grant.ServerUser,
+			ServerName: grant.ServerName,
+			SecretKey:  grant.SecretKey,
+			BindAddr:   bindAddr,
+			BindPort:   binding.BindPort,
+		})
+	}
+	slices.SortFunc(visitors, func(a, b engine.VisitorSpec) int { return strings.Compare(a.TunnelID, b.TunnelID) })
+	if err := runtime.apply(ctx, remote, tunnels, visitors); err != nil {
 		d.updateStatus("隧道启动失败 · "+err.Error(), nil)
 	}
 }

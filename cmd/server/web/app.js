@@ -7,6 +7,12 @@ const portInput = byId('public-port');
 const portSave = byId('port-save');
 const portCancel = byId('port-cancel');
 const portError = byId('port-error');
+const accessDialog = byId('access-dialog');
+const accessForm = byId('access-form');
+const accessList = byId('access-list');
+const accessSave = byId('access-save');
+const accessCancel = byId('access-cancel');
+const accessError = byId('access-error');
 const inviteDialog = byId('invite-dialog');
 const inviteForm = byId('invite-form');
 const inviteRemark = byId('invite-remark');
@@ -49,6 +55,7 @@ function displaySession(value) {
     byId('invites').replaceChildren();
     if (detail.open) detail.close();
     if (portDialog.open) portDialog.close();
+    if (accessDialog.open) accessDialog.close();
     if (inviteDialog.open) inviteDialog.close();
   }
 }
@@ -132,9 +139,16 @@ function render(data) {
   const deviceIndex = new Map(data.devices.map((item) => [item.id, item]));
   const inviteIndex = new Map(data.invites.map((item) => [item.id, item]));
   for (const tunnel of data.tunnels) {
+    const isSTCP = tunnel.type === 'stcp';
     const row = tunnels.insertRow();
-    addCell(row, element('strong', tunnel.name), element('br'), element('small', tunnel.device));
-    addCell(row, element('div', tunnel.address || '—'), element('small', `${tunnel.localIP}:${tunnel.localPort}`));
+    addCell(row, element('strong', tunnel.name), element('span', isSTCP ? 'STCP' : 'TCP', `badge ${isSTCP ? 'stcp' : ''}`), element('br'), element('small', tunnel.device));
+    if (isSTCP) {
+      const names = (tunnel.allowedUsers || []).map((id) => deviceIndex.get(id)?.name || id);
+      const summary = names.length ? `STCP 私有 · 授权：${names.join('、')}` : 'STCP 私有 · 未授权访问设备';
+      addCell(row, element('div', summary), element('small', `${tunnel.localIP}:${tunnel.localPort}`));
+    } else {
+      addCell(row, element('div', tunnel.address || '—'), element('small', `${tunnel.localIP}:${tunnel.localPort}`));
+    }
     const [label, status] = tunnelStatus(tunnel);
     addCell(row, element('span', label, `status ${status}`));
     addCell(row, ...directions(tunnel.rate, mbps));
@@ -142,12 +156,13 @@ function render(data) {
     const actions = element('div', undefined, 'actions');
     const change = (action) => submit(() => api(`/tunnels/${tunnel.id}`, { action }), '隧道状态已更新');
     const openPort = () => openPortDialog(tunnel, data.portFirst, data.portLast);
+    const openAccess = () => openAccessDialog(tunnel, data.devices);
     if (tunnel.state === 'pending') {
-      actions.append(button('批准', openPort), button('拒绝', () => change('reject'), 'danger'));
+      actions.append(button('批准', isSTCP ? openAccess : openPort), button('拒绝', () => change('reject'), 'danger'));
     }
     if (tunnel.state === 'approved') {
       if (!deviceIndex.get(tunnel.deviceID)?.revoked) {
-        actions.append(button('改端口', openPort));
+        actions.append(isSTCP ? button('访问权限', openAccess) : button('改端口', openPort));
         actions.append(button(tunnel.enabled ? '停用' : '启用', () => change(tunnel.enabled ? 'disable' : 'enable')));
       }
       actions.append(button('流量详情', () => openDetail(tunnel)));
@@ -230,6 +245,59 @@ portCancel.onclick = () => portDialog.close();
 portDialog.oncancel = (event) => {
   if (portSave.disabled) event.preventDefault();
 };
+accessCancel.onclick = () => accessDialog.close();
+accessDialog.oncancel = (event) => {
+  if (accessSave.disabled) event.preventDefault();
+};
+
+function openAccessDialog(tunnel, devices) {
+  const editing = tunnel.state === 'approved';
+  byId('access-title').textContent = `${editing ? 'STCP 访问权限' : '批准 STCP 隧道'} · ${tunnel.name}`;
+  byId('access-help').textContent = '勾选允许访问该 STCP 隧道的已授权设备。服务端会自动生成并同步密钥，无需开放公网端口。';
+  accessSave.textContent = editing ? '保存权限' : '批准';
+  accessError.hidden = true;
+  accessList.replaceChildren();
+  const selected = new Set(tunnel.allowedUsers || []);
+  const activeDevices = devices.filter((item) => !item.revoked);
+  if (!activeDevices.length) {
+    accessList.append(element('small', '暂无可授权的在线/已绑定设备'));
+  } else {
+    for (const item of activeDevices) {
+      const label = element('label', undefined, 'access-item');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = item.id;
+      box.checked = selected.has(item.id);
+      label.append(box, element('span', `${item.name} (${item.id})`));
+      accessList.append(label);
+    }
+  }
+  accessForm.onsubmit = async (event) => {
+    event.preventDefault();
+    if (accessSave.disabled) return;
+    const allowedUsers = Array.from(accessList.querySelectorAll('input[type="checkbox"]:checked')).map((el) => el.value);
+    accessSave.disabled = accessCancel.disabled = true;
+    accessError.hidden = true;
+    try {
+      await api(`/tunnels/${tunnel.id}`, { action: editing ? 'set-access' : 'approve', allowedUsers });
+      accessDialog.close();
+      showMessage(editing ? '访问权限已保存' : 'STCP 隧道已批准');
+      if (document.activeElement.closest('table')) document.activeElement.blur();
+      await refresh();
+    } catch (error) {
+      if (error.status === 401) {
+        displaySession(false);
+        showMessage(error.message, true);
+      } else {
+        accessError.textContent = error.message;
+        accessError.hidden = false;
+      }
+    } finally {
+      accessSave.disabled = accessCancel.disabled = false;
+    }
+  };
+  accessDialog.showModal();
+}
 
 function openPortDialog(tunnel, first, last) {
   const editing = tunnel.state === 'approved';

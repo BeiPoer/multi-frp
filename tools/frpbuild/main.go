@@ -47,6 +47,14 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	controlSource, err := os.ReadFile(filepath.Join(module.Dir, "server", "control.go"))
+	if err != nil {
+		return err
+	}
+	patchedControl, err := patchControl(string(controlSource))
+	if err != nil {
+		return err
+	}
 	buildDir, err := os.MkdirTemp("", "multifrp-build-")
 	if err != nil {
 		return err
@@ -56,6 +64,9 @@ func run(args []string) error {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(localFRP, "server", "service.go"), []byte(patched), 0600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(localFRP, "server", "control.go"), []byte(patchedControl), 0600); err != nil {
 		return err
 	}
 	for _, name := range []string{"go.mod", "go.sum"} {
@@ -105,10 +116,46 @@ func RequireWorkConnLoginSession(loginSession, workSession io.Closer) error {
 
 // RegisterWorkConn register a new work connection to control and proxies need it.`,
 		},
+		{
+			"\tif err = svr.RegisterVisitorConn(conn, m, acceptedConn.wireProtocol); err != nil {",
+			"\tif err = svr.RegisterVisitorConn(conn, m, acceptedConn.wireProtocol, session); err != nil {",
+		},
+		{
+			"func (svr *Service) RegisterVisitorConn(visitorConn net.Conn, newMsg *msg.NewVisitorConn, wireProtocol string) error {",
+			"func (svr *Service) RegisterVisitorConn(visitorConn net.Conn, newMsg *msg.NewVisitorConn, wireProtocol string, visitorSession io.Closer) error {",
+		},
+		{
+			"\tif newMsg.RunID != \"\" {\n\t\tadmitted, err := svr.ctlManager.admitVisitorByRunID(newMsg.RunID, func(visitorUser, controlWireProtocol, controlUDPPacketCodec string) error {\n\t\t\tif wireProtocol != controlWireProtocol {\n\t\t\t\treturn fmt.Errorf(\"visitor connection wire protocol mismatch: got %s want %s\", wireProtocol, controlWireProtocol)\n\t\t\t}\n\t\t\treturn admit(visitorUser, controlWireProtocol, controlUDPPacketCodec)\n\t\t})",
+			"\tif newMsg.RunID != \"\" {\n\t\tadmitted, err := svr.ctlManager.admitVisitorByRunID(newMsg.RunID, func(visitorUser, controlWireProtocol, controlUDPPacketCodec string, loginSession io.Closer) error {\n\t\t\tif err := RequireWorkConnLoginSession(loginSession, visitorSession); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tif wireProtocol != controlWireProtocol {\n\t\t\t\treturn fmt.Errorf(\"visitor connection wire protocol mismatch: got %s want %s\", wireProtocol, controlWireProtocol)\n\t\t\t}\n\t\t\treturn admit(visitorUser, controlWireProtocol, controlUDPPacketCodec)\n\t\t})",
+		},
+		{
+			"\treturn admit(\"\", wireProtocol, \"\")",
+			"\treturn fmt.Errorf(\"visitor connection requires run id\")",
+		},
 	}
 	for _, edit := range edits {
 		if strings.Count(source, edit.old) != 1 {
 			return "", fmt.Errorf("FRP work connection patch could not uniquely match %q", edit.old)
+		}
+		source = strings.Replace(source, edit.old, edit.new, 1)
+	}
+	return source, nil
+}
+
+func patchControl(source string) (string, error) {
+	edits := []struct{ old, new string }{
+		{
+			"func (cm *ControlManager) admitVisitorByRunID(runID string, admit func(user, wireProtocol, udpPacketCodec string) error) (bool, error) {",
+			"func (cm *ControlManager) admitVisitorByRunID(runID string, admit func(user, wireProtocol, udpPacketCodec string, session io.Closer) error) (bool, error) {",
+		},
+		{
+			"\treturn true, admit(ctl.sessionCtx.LoginMsg.User, ctl.sessionCtx.WireProtocol, ctl.sessionCtx.UDPPacketCodec)",
+			"\treturn true, admit(ctl.sessionCtx.LoginMsg.User, ctl.sessionCtx.WireProtocol, ctl.sessionCtx.UDPPacketCodec, ctl.sessionCtx.Session)",
+		},
+	}
+	for _, edit := range edits {
+		if strings.Count(source, edit.old) != 1 {
+			return "", fmt.Errorf("FRP control patch could not uniquely match %q", edit.old)
 		}
 		source = strings.Replace(source, edit.old, edit.new, 1)
 	}
